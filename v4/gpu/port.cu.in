@@ -1,0 +1,217 @@
+// Rebuild with generate.py. The locked fourth.cpp provides the scalar formulas.
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <cstdlib>
+#include <initializer_list>
+namespace {
+@TYPES@
+using Frame=float[N];
+__device__ inline float clamp(float x,float lo,float hi){return max(lo,min(x,hi));}
+__device__ inline void order(float &a,float &b){float v=min(a,b); b=max(a,b); a=v;}
+
+struct List {
+    Dot a[96];
+    int n;
+    __device__ const Dot* begin() const{return a;}
+    __device__ const Dot* end() const{return a+n;}
+    __device__ Dot& operator[](int i){return a[i];}
+    __device__ bool empty() const{return !n;}
+    __device__ const Dot& front() const{return a[0];}
+};
+using Key=unsigned long long;
+struct Item {Key key;float x,y;};
+struct Work {
+    Pixel frames[5*N];
+    Frame light[5], flashes[4];
+    int count[4];
+    Item items[4][N];
+    Dot raw[4][N];
+    List dots[4], pool[3], recent[3], shortList[3], temp[4];
+    float prefix, scores[32], result[2];
+};
+@SCORING@
+
+__global__ void prepare(Work* w){
+    int j=blockIdx.x*blockDim.x+threadIdx.x;
+    auto light=w->light;
+    auto frames=w->frames;
+    for(int t=0;t<=4;t++){@LIGHT@}
+    int i=j;
+    for(int t=1;t<=4;t++){
+        auto &a=light[t], &flash=w->flashes[t-1];
+        @FLASH@
+    }
+    if(j<4) w->count[j]=0;
+}
+
+// Compact candidates for scanning. The low bits make every finite-score tie
+// resolve to the lowest linear pixel index, independent of atomic insertion order.
+__global__ void detect(Work* w){
+    int i=blockIdx.x*blockDim.x+threadIdx.x, x=i%W,y=i/W;
+    if(x<6||x>=W-6||y<6||y>=H-6) return;
+    int k=blockIdx.y,t=k+1,u=t<=2?t+1:t-1;
+    auto &flash=w->flashes[k], &a=w->light[t], &b=w->light[u], &bg=w->light[0];
+    auto frames=w->frames;
+@FIND@
+    unsigned bits=__float_as_uint(p.score==0.f?0.f:p.score);
+    bits=bits&0x80000000u?~bits:(bits^0x80000000u);
+    Key key=(Key(bits)<<32)|unsigned(N-i);
+    p.x+=.5f; p.y+=.5f;
+    w->raw[k][i]=p;
+    int slot=atomicAdd(&w->count[k],1);
+    w->items[k][slot]={key,p.x,p.y};
+}
+
+__device__ Key warpMax(Key x) {
+    #pragma unroll
+    for(int d=16;d;d/=2){
+        Key y=__shfl_down_sync(0xffffffff,x,d);
+        if(y>x)x=y;
+    }
+    return x;
+}
+constexpr int NT=512;
+// Stable greedy nonmaximum suppression. Each pass removes only the previous
+// winner and its neighbors, then picks the next maximum among the survivors.
+__global__ void selectDots(Work* w){
+    __shared__ Key winners[32], winner;
+    __shared__ float2 last;
+    int k=blockIdx.x,lane=threadIdx.x&31,n=w->count[k];
+    int out=0;
+    Item* items=w->items[k];
+    while(out<(k==3?96:32) && out<n){
+        Key best=0;
+        for(int j=threadIdx.x;j<n;j+=NT){
+            auto p=items[j];
+            if(out && abs(p.x-last.x)<4 && abs(p.y-last.y)<4){
+                items[j].key=0;
+            } else if(p.key>best) best=p.key;
+        }
+        best=warpMax(best);
+        if(!lane) winners[threadIdx.x/32]=best;
+        __syncthreads();
+        if(threadIdx.x<32){
+            best=warpMax(lane<NT/32?winners[lane]:0);
+            if(!lane){
+                winner=best;
+                if(best){
+                    Dot p=w->raw[k][N-unsigned(best)];
+                    w->dots[k][out]=p;
+                    last=make_float2(p.x,p.y);
+                }
+            }
+        }
+        __syncthreads();
+        if(!winner)break;
+        ++out;
+    }
+    if(!threadIdx.x)w->dots[k].n=out;
+}
+__global__ void describeDots(Work* w,int start){
+    int k=start+blockIdx.y,j=blockIdx.x;
+    auto &v=w->dots[k];
+    if(j<v.n)describe(*w,v[j],w->frames,k+1);
+}
+__global__ void boost(Work* w){
+    int j=blockIdx.x+16;
+    auto& v=w->dots[3];
+    if(v.n>32 && j<v.n)v[j].score+=support(w->shortList,v[j],w->frames);
+}
+
+// Parallel stable rank exactly reproduces the small stable_sort calls.
+__global__ void rankDots(Work* w,int first,bool shortlist){
+    int k=first+blockIdx.x,j=threadIdx.x;
+    auto &v=w->dots[k], &tmp=w->temp[k];
+    int n=v.n,lo=shortlist?16:0;
+    if(shortlist && n<=32)return;
+    if(j>=lo && j<n){
+        int rank=lo;
+        float val=v[j].score;
+        for(int i=lo;i<n;i++)
+            rank+=v[i].score>val||(v[i].score==val && i<j);
+        tmp[rank]=v[j];
+    }
+    __syncthreads();
+    n=min(n,32);
+    if(j>=lo && j<n) v[j]=tmp[j];
+    if(k<3 && j<n){
+        w->pool[k][j]=tmp[j];
+        if(j<7) w->shortList[k][j]=w->recent[k][j]=tmp[j];
+    }
+    if(!j){
+        if(k<3){
+            w->pool[k].n=n;
+            int m=w->shortList[k].n=min(7,n);
+            while(m && tmp[m-1].score<=-7)--m;
+            w->recent[k].n=m;
+            n=min(n,10);
+            while(n && tmp[n-1].score<=-9)--n;
+        }
+        v.n=n;
+    }
+}
+__global__ void prefixScore(Work* w){w->prefix=route(w->recent,nullptr);}
+__global__ void evaluate(Work* w){
+    auto &wdata=*w;
+    auto dots=w->dots,pool=w->pool,recent=w->recent;
+    auto frames=w->frames;
+    int j=blockIdx.x;
+    if(j>=dots[3].n)return;
+    Dot p=dots[3][j];
+    if(p.score<=-13)return;
+    float prefix=w->prefix;
+    float h=dots[2].empty()?-5.f:clamp(dots[2].front().score,-5.f,4.f);
+@SCORE@
+    w->scores[j]=score;
+}
+__global__ void choosePoint(Work* w){
+    auto &wdata=*w;
+    auto result=w->result;
+    float best=-1e5f,next=-1e5f;
+    result[0]=result[1]=0;
+    int j=0;
+    for(auto p:w->dots[3]){
+        if(p.score<=-13)break;
+        float score=w->scores[j++];
+@DECIDE@
+}
+
+void checked(cudaError_t status,int line) {
+    if(status!=cudaSuccess){
+        std::fprintf(stderr,"gpu.cu:%d CUDA error %d: %s\n",line,int(status),cudaGetErrorString(status));
+        std::abort();
+    }
+}
+#define CHECK(op) checked((op),__LINE__)
+#define LAUNCH(...) do { __VA_ARGS__; CHECK(cudaGetLastError()); } while(0)
+struct Scratch {
+    Work* device=nullptr;
+    int ordinal=-1;
+    Scratch(){ CHECK(cudaGetDevice(&ordinal)); CHECK(cudaMalloc(&device,sizeof(Work))); }
+    ~Scratch(){
+        cudaError_t s=cudaFree(device);
+        if(s!=cudaErrorCudartUnloading)CHECK(s);
+    }
+};
+}
+extern "C" __attribute__((visibility("default"))) void locate(const void* frames,float* result,int /*reserved*/){
+    static thread_local Scratch scratch;
+    int ordinal;
+    CHECK(cudaGetDevice(&ordinal));
+    if(ordinal!=scratch.ordinal)CHECK(cudaErrorInvalidDevice);
+    Work* w=scratch.device;
+    CHECK(cudaMemcpy(w->frames,frames,sizeof(w->frames),cudaMemcpyHostToDevice));
+    LAUNCH(prepare<<<N/256,256>>>(w));
+    LAUNCH(detect<<<dim3(N/256,4),256>>>(w));
+    LAUNCH(selectDots<<<4,NT>>>(w));
+    LAUNCH(describeDots<<<dim3(32,3),1>>>(w,0));
+    LAUNCH(rankDots<<<3,32>>>(w,0,false));
+    LAUNCH(prefixScore<<<1,1>>>(w));
+    LAUNCH(boost<<<80,1>>>(w));
+    LAUNCH(rankDots<<<1,96>>>(w,3,true));
+    LAUNCH(describeDots<<<32,1>>>(w,3));
+    LAUNCH(rankDots<<<1,32>>>(w,3,false));
+    LAUNCH(evaluate<<<32,1>>>(w));
+    LAUNCH(choosePoint<<<1,1>>>(w));
+    CHECK(cudaMemcpy(result,w->result,2*sizeof(float),cudaMemcpyDeviceToHost));
+}

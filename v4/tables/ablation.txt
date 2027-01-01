@@ -1,0 +1,13 @@
+Detector ablation under primary (4) and secondary (2) tolerances. Score is F1, in points.
+tennis v3 center v4 net
+4 [89.4284 89.6788 90.0049 93.8961]
+2 [78.2852 77.4415 77.679  79.8899]
+Test v3 center v4 net
+4 [84.4745 84.5837 84.9745 89.8856]
+2 [77.3844 76.7092 77.0772 81.3649]
+Amateur v3 center v4 net
+4 [90.5604 90.9331 91.1722 90.8602]
+2 [73.0399 71.7653 72.0754 71.5306]
+tabletennis v3 center v4 net
+4 [96.9288 96.9982 97.1788 97.4973]
+2 [95.1917 96.6032 96.7423 96.5339]

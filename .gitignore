@@ -1,0 +1,16 @@
+*.so
+__pycache__/
+*.pyc
+.venv/
+data/
+out/
+/timings.csv
+*.pth
+/comparison/
+/old/
+/results/
+/positions.csv
+/last-run.csv
+*.mp4
+*.npy
+*.npz
